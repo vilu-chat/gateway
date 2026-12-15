@@ -11,9 +11,12 @@ import (
 	"syscall"
 
 	"github.com/vilu-chat/gateway/internal/amqp"
+	"github.com/vilu-chat/gateway/internal/auth"
 	"github.com/vilu-chat/gateway/internal/config"
 	"github.com/vilu-chat/gateway/internal/events"
+	"github.com/vilu-chat/gateway/internal/hub"
 	"github.com/vilu-chat/gateway/internal/server"
+	"github.com/vilu-chat/gateway/internal/ws"
 )
 
 func main() {
@@ -47,6 +50,22 @@ func run() error {
 	// RabbitMQ is deliberately not a readiness check: when the broker is down the gateway keeps its sockets
 	// open and resumes as soon as it returns, and a failing /readyz would also stop new connections.
 	srv := server.New(":"+cfg.Port, nil, log)
+
+	// The verifier does not block on the key server: if Keycloak is down at start, sockets are told to retry
+	// (close code 1013) until the keys arrive.
+	verifier, err := auth.NewVerifier(ctx, auth.Options{
+		JWKSURL: cfg.KeycloakJWKSURL, Issuer: cfg.KeycloakIssuer, Audience: cfg.KeycloakAudience, Logger: log,
+	})
+	if err != nil {
+		return err
+	}
+	connections := hub.New(cfg.MaxConnectionsPerUser)
+	wsHandler := ws.New(ws.Options{
+		Verifier: verifier, Hub: connections, Logger: log, AllowedOrigins: cfg.AllowedOrigins,
+	})
+	srv.Handle("GET /ws", wsHandler)
+	// Close the sockets with 1001 before the HTTP server stops, since Shutdown does not wait for hijacked connections.
+	srv.OnShutdown(func(ctx context.Context) { _ = wsHandler.Shutdown(ctx) })
 
 	var wg sync.WaitGroup
 	wg.Add(1)

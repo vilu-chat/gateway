@@ -20,6 +20,7 @@ type Server struct {
 	mux    *http.ServeMux
 	checks map[string]Check
 	log    *slog.Logger
+	hooks  []func(ctx context.Context)
 }
 
 // New returns a server listening on addr (for example ":8003"). Nothing is served until Run.
@@ -39,12 +40,16 @@ func New(addr string, checks map[string]Check, log *slog.Logger) *Server {
 // Handle registers another route, for example GET /ws. Call it before Run.
 func (s *Server) Handle(pattern string, handler http.Handler) { s.mux.Handle(pattern, handler) }
 
+// OnShutdown registers a function that runs when the server is asked to stop, before it stops accepting
+// requests, in the order registered and within the shutdown timeout. WebSockets are hijacked connections that
+// http.Server does not track, so the code that owns them closes them here.
+func (s *Server) OnShutdown(f func(ctx context.Context)) { s.hooks = append(s.hooks, f) }
+
 // Handler returns the root handler, for tests.
 func (s *Server) Handler() http.Handler { return s.http.Handler }
 
-// Run serves until ctx is cancelled, then stops accepting connections and waits up to timeout for requests
-// in flight. Hijacked connections (WebSockets) are not tracked by http.Server, so whoever owns them closes
-// them first (see the shutdown hook added with the hub).
+// Run serves until ctx is cancelled, then runs the OnShutdown hooks, stops accepting connections and waits up
+// to timeout in total for them and for requests in flight.
 func (s *Server) Run(ctx context.Context, timeout time.Duration) error {
 	failed := make(chan error, 1)
 	go func() {
@@ -63,6 +68,9 @@ func (s *Server) Run(ctx context.Context, timeout time.Duration) error {
 	s.log.Info("shutting down", "timeout", timeout.String())
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	for _, hook := range s.hooks {
+		hook(shutdownCtx)
+	}
 	if err := s.http.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("http shutdown: %w", err)
 	}

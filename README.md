@@ -8,7 +8,7 @@ The design is `notifications-spec.md` in the main repository (`vilu-chat`); the 
 
 ## Status
 
-Steps 1.1 and 1.2 of the build order. It serves `/healthz` and `/readyz`, stops cleanly on SIGTERM and consumes
+Steps 1.1, 1.2 and the first half of 1.3 of the build order (`/ws` with auth, hub, pings and re-auth; Redis presence and the Redis readiness check come next, and events are not yet delivered to sockets). It serves `/healthz` and `/readyz`, stops cleanly on SIGTERM and consumes
 events from RabbitMQ, reconnecting by itself. The events are only logged for now (type, id, number of recipients,
 never the payload). Authentication, the hub, Redis presence and `/ws` are still to come.
 
@@ -62,7 +62,7 @@ In compose (from `vilu-chat/`): `docker compose up -d --build gateway`. It liste
 | `KEYCLOAK_ISSUER` | required | Expected `iss` of the tokens |
 | `KEYCLOAK_JWKS_URL` | required | Where the signing keys are fetched |
 | `KEYCLOAK_AUDIENCE` | required | Expected `aud`, `chat-api` |
-| `ALLOWED_ORIGINS` | empty | Comma-separated exact browser origins allowed to open a WebSocket. Empty accepts none |
+| `ALLOWED_ORIGINS` | empty | Comma-separated exact browser origins allowed to open a WebSocket. A request that has an `Origin` header must match one of these (empty means no browser is accepted); a request with no `Origin` header (not a browser) is allowed, because the token in the first frame is what authenticates it |
 | `PORT` | `8003` | |
 | `MAX_CONNECTIONS_PER_USER` | `10` | |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `15` | |
@@ -74,3 +74,17 @@ In compose (from `vilu-chat/`): `docker compose up -d --build gateway`. It liste
 | --- | --- |
 | `GET /healthz` | Liveness: the process is serving. Checks no dependency, so an outage of Redis or RabbitMQ never restarts the gateway and drops every socket |
 | `GET /readyz` | Readiness: every registered dependency answers (none yet) |
+| `GET /ws` | WebSocket. The first frame must be `{"type":"auth","data":{"token":"<jwt>","device_id":"<uuid>"}}` within 5 seconds. Later `auth` frames refresh the token (same user and device only), and `ack` frames confirm an event. See `frontend-realtime-guide.md` in the main repo |
+
+### Close codes
+
+| Code | Meaning |
+| --- | --- |
+| 1001 | The gateway is shutting down |
+| 1008 | The client was too slow to read its frames (send buffer of 64 full) |
+| 1009 | A frame larger than 4 KB was sent |
+| 1013 | The signing keys are unavailable, so the token could not be checked. Not the client's fault |
+| 4401 | No valid `auth` frame in time, a bad refresh, or the token expired (30 s grace after `exp`) |
+| 4429 | More than `MAX_CONNECTIONS_PER_USER` open sockets for this user |
+
+A browser request with a disallowed `Origin` is refused with HTTP 403 before the upgrade. Pings go out every 30 s and a client that does not answer within 10 s is dropped.
