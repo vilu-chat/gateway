@@ -7,9 +7,12 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
+	"github.com/vilu-chat/gateway/internal/amqp"
 	"github.com/vilu-chat/gateway/internal/config"
+	"github.com/vilu-chat/gateway/internal/events"
 	"github.com/vilu-chat/gateway/internal/server"
 )
 
@@ -32,11 +35,40 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Readiness checks for RabbitMQ and Redis are registered here as those pieces arrive.
+	consumer, err := amqp.New(amqp.Options{
+		URL:     cfg.RabbitMQURL,
+		Handler: logEvent(log), // replaced by the hub in step 1.4
+		Logger:  log,
+	})
+	if err != nil {
+		return err
+	}
+
+	// RabbitMQ is deliberately not a readiness check: when the broker is down the gateway keeps its sockets
+	// open and resumes as soon as it returns, and a failing /readyz would also stop new connections.
 	srv := server.New(":"+cfg.Port, nil, log)
-	if err := srv.Run(ctx, cfg.ShutdownTimeout); err != nil {
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		consumer.Run(ctx)
+	}()
+
+	err = srv.Run(ctx, cfg.ShutdownTimeout)
+	stop() // if the server failed on its own, stop the consumer too
+	wg.Wait()
+	if err != nil {
 		return fmt.Errorf("run: %w", err)
 	}
 	log.Info("gateway stopped")
 	return nil
+}
+
+// logEvent is a placeholder handler. It logs who an event is for, never the payload: message text and names
+// do not belong in logs.
+func logEvent(log *slog.Logger) amqp.Handler {
+	return func(_ context.Context, e events.Event) {
+		log.Info("event received", "event_id", e.ID, "type", e.Type, "recipients", len(e.Recipients), "bytes", len(e.Data))
+	}
 }
