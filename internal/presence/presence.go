@@ -88,6 +88,28 @@ func (s *Store) Offline(userID, deviceID, connID uuid.UUID) {
 	})
 }
 
+// AckTTL is how long an ack is remembered. The notification service looks for it within a few seconds.
+const AckTTL = 60 * time.Second
+
+// AckKey is the Redis key of the devices of a user that confirmed an event.
+func AckKey(eventID, userID uuid.UUID) string {
+	return "ack:" + eventID.String() + ":" + userID.String()
+}
+
+// Ack records that a device showed an event while the page was visible, so the notification service skips the
+// push for it.
+func (s *Store) Ack(userID, deviceID, eventID uuid.UUID) {
+	key := AckKey(eventID, userID)
+	s.do("ack", func(ctx context.Context) error {
+		_, err := s.rdb.TxPipelined(ctx, func(p redis.Pipeliner) error {
+			p.SAdd(ctx, key, deviceID.String())
+			p.Expire(ctx, key, AckTTL)
+			return nil
+		})
+		return err
+	})
+}
+
 // Ping is the readiness check. It always asks Redis, even while writes are being skipped.
 func (s *Store) Ping(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout*2)

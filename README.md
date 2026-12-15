@@ -8,7 +8,7 @@ The design is `notifications-spec.md` in the main repository (`vilu-chat`); the 
 
 ## Status
 
-Steps 1.1 to 1.3 of the build order: `/ws` with auth, hub, pings and re-auth, Redis presence and a Redis readiness check. Events are not yet delivered to sockets (step 1.4). It serves `/healthz` and `/readyz`, stops cleanly on SIGTERM and consumes
+Steps 1.1 to 1.4 of the build order: `/ws` with auth, hub, pings and re-auth, Redis presence and readiness check, delivery of broker events to sockets, and acks. It serves `/healthz` and `/readyz`, stops cleanly on SIGTERM and consumes
 events from RabbitMQ, reconnecting by itself. The events are only logged for now (type, id, number of recipients,
 never the payload). Authentication, the hub, Redis presence and `/ws` are still to come.
 
@@ -94,3 +94,9 @@ A browser request with a disallowed `Origin` is refused with HTTP 403 before the
 While a socket is open the gateway keeps `presence:{user_id}` in Redis: a sorted set whose members are `{device_id}:{conn_id}` and whose score is the unix time the entry stops counting (now + 90 s). The entry is written on connect, renewed after every answered ping (30 s), and removed on disconnect. The key itself expires after 120 s. A reader counts only members with a score in the future, so a crashed gateway's entries fade within 90 s.
 
 Presence is best effort. If Redis is down the sockets are untouched, writes are skipped for 5 s at a time (so a connect never waits on Redis), one warning is logged per 30 s, and `/readyz` answers 503 so a new socket is not routed to this instance. `/healthz` stays 200, so the pod is not restarted.
+
+## Delivery and acks
+
+Every instance has its own queue bound to all client-facing events and receives every event. For each recipient in `data.recipient_user_ids` it queues a frame `{"type","event_id","data"}` on that user's connections *on this instance*, so a device gets an event once however many instances run. Redelivery by the broker can repeat a frame; clients drop repeats by `event_id`. `data` is forwarded untouched and only counts are logged, never content.
+
+An `ack` frame adds the device to the Redis set `ack:{event_id}:{user_id}` (60 s TTL). The notification service reads it to skip pushes for users who saw the event.

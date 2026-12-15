@@ -111,3 +111,24 @@ func TestInvalidURL(t *testing.T) {
 		t.Fatal("accepted an invalid URL")
 	}
 }
+
+func TestAckRecordsTheDeviceWithAShortTTL(t *testing.T) {
+	s, mr, _ := newStore(t)
+	user, event := uuid.New(), uuid.New()
+	d1, d2 := uuid.New(), uuid.New()
+	s.Ack(user, d1, event)
+	s.Ack(user, d2, event)
+	s.Ack(user, d1, event) // repeats do not duplicate
+
+	members, err := mr.SMembers(AckKey(event, user))
+	if err != nil || len(members) != 2 {
+		t.Fatalf("members = %v, err = %v", members, err)
+	}
+	if ttl := mr.TTL(AckKey(event, user)); ttl != AckTTL {
+		t.Fatalf("ttl = %v, want %v", ttl, AckTTL)
+	}
+	// Another user's ack of the same event is a different key.
+	if mr.Exists(AckKey(event, uuid.New())) {
+		t.Fatal("ack leaked to another user")
+	}
+}

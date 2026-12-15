@@ -13,7 +13,7 @@ import (
 	"github.com/vilu-chat/gateway/internal/amqp"
 	"github.com/vilu-chat/gateway/internal/auth"
 	"github.com/vilu-chat/gateway/internal/config"
-	"github.com/vilu-chat/gateway/internal/events"
+	"github.com/vilu-chat/gateway/internal/deliver"
 	"github.com/vilu-chat/gateway/internal/hub"
 	"github.com/vilu-chat/gateway/internal/presence"
 	"github.com/vilu-chat/gateway/internal/server"
@@ -39,9 +39,11 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	connections := hub.New(cfg.MaxConnectionsPerUser)
+
 	consumer, err := amqp.New(amqp.Options{
 		URL:     cfg.RabbitMQURL,
-		Handler: logEvent(log), // replaced by the hub in step 1.4
+		Handler: deliver.Handler(connections, log),
 		Logger:  log,
 	})
 	if err != nil {
@@ -67,9 +69,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	connections := hub.New(cfg.MaxConnectionsPerUser)
 	wsHandler := ws.New(ws.Options{
-		Verifier: verifier, Hub: connections, Logger: log, AllowedOrigins: cfg.AllowedOrigins, Presence: presenceStore,
+		Verifier: verifier, Hub: connections, Logger: log, AllowedOrigins: cfg.AllowedOrigins, Presence: presenceStore, OnAck: presenceStore.Ack,
 	})
 	srv.Handle("GET /ws", wsHandler)
 	// Close the sockets with 1001 before the HTTP server stops, since Shutdown does not wait for hijacked connections.
@@ -90,12 +91,4 @@ func run() error {
 	}
 	log.Info("gateway stopped")
 	return nil
-}
-
-// logEvent is a placeholder handler. It logs who an event is for, never the payload: message text and names
-// do not belong in logs.
-func logEvent(log *slog.Logger) amqp.Handler {
-	return func(_ context.Context, e events.Event) {
-		log.Info("event received", "event_id", e.ID, "type", e.Type, "recipients", len(e.Recipients), "bytes", len(e.Data))
-	}
 }
