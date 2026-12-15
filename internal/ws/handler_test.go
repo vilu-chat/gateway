@@ -33,6 +33,28 @@ const allowedOrigin = "http://localhost:8080"
 
 type ack struct{ user, device, event uuid.UUID }
 
+type presenceLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (p *presenceLog) add(kind string, u, d, c uuid.UUID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.events = append(p.events, fmt.Sprintf("%s %s %s %s", kind, u, d, c))
+}
+func (p *presenceLog) Online(u, d, c uuid.UUID)  { p.add("online", u, d, c) }
+func (p *presenceLog) Renew(u, d, c uuid.UUID)   { p.add("renew", u, d, c) }
+func (p *presenceLog) Offline(u, d, c uuid.UUID) { p.add("offline", u, d, c) }
+func (p *presenceLog) kinds() (out []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range p.events {
+		out = append(out, strings.Fields(e)[0])
+	}
+	return out
+}
+
 type env struct {
 	provider *authtest.Provider
 	hub      *hub.Hub
@@ -535,5 +557,66 @@ func TestManyClientsAtOnce(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Error(err)
+	}
+}
+
+func TestPresenceFollowsTheConnection(t *testing.T) {
+	log := &presenceLog{}
+	e := newEnv(t, func(o *ws.Options) {
+		o.Presence = log
+		o.PingInterval = 50 * time.Millisecond
+	})
+	c := e.connect(t, anna)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { // reading is what answers pings
+		defer close(done)
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
+	}()
+	waitFor(t, "two renewals", func() bool {
+		n := 0
+		for _, k := range log.kinds() {
+			if k == "renew" {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	cancel()
+	c.CloseNow()
+	<-done
+	waitFor(t, "offline", func() bool { k := log.kinds(); return k[len(k)-1] == "offline" })
+
+	if k := log.kinds(); k[0] != "online" {
+		t.Fatalf("events = %v, want online first", k)
+	}
+	// Online, renew and offline all name the same connection.
+	var ids = map[string]bool{}
+	log.mu.Lock()
+	for _, ev := range log.events {
+		ids[strings.Fields(ev)[3]] = true
+	}
+	log.mu.Unlock()
+	if len(ids) != 1 {
+		t.Fatalf("%d distinct connection ids, want 1", len(ids))
+	}
+}
+
+func TestARejectedSocketLeavesNoPresence(t *testing.T) {
+	log := &presenceLog{}
+	e := newEnv(t, func(o *ws.Options) { o.Presence = log })
+	c, _, err := e.dial(t, allowedOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send(t, c, authFrame("garbage", device))
+	closeCode(t, c)
+	if k := log.kinds(); len(k) != 0 {
+		t.Fatalf("events = %v, want none", k)
 	}
 }

@@ -34,6 +34,19 @@ type TokenVerifier interface {
 }
 
 // Options configures the handler. Everything but Verifier and Hub has a default.
+// Presence is told when a connection comes and goes. Renew is called after every answered ping.
+type Presence interface {
+	Online(userID, deviceID, connID uuid.UUID)
+	Renew(userID, deviceID, connID uuid.UUID)
+	Offline(userID, deviceID, connID uuid.UUID)
+}
+
+type noPresence struct{}
+
+func (noPresence) Online(_, _, _ uuid.UUID)  {}
+func (noPresence) Renew(_, _, _ uuid.UUID)   {}
+func (noPresence) Offline(_, _, _ uuid.UUID) {}
+
 type Options struct {
 	Verifier TokenVerifier
 	Hub      *hub.Hub
@@ -43,6 +56,9 @@ type Options struct {
 	// (browsers always do) must match one; a request without one (not a browser) is let through, since the
 	// token in the first frame is what authenticates it.
 	AllowedOrigins []string
+
+	// Presence records who is online. Optional. Its methods must not fail the connection, and must be quick.
+	Presence Presence
 
 	// OnAck is called for every valid ack frame. Optional.
 	OnAck func(userID, deviceID, eventID uuid.UUID)
@@ -73,6 +89,9 @@ func New(opts Options) *Handler {
 		if *d <= 0 {
 			*d = v
 		}
+	}
+	if opts.Presence == nil {
+		opts.Presence = noPresence{}
 	}
 	setDefault(&opts.AuthTimeout, 5*time.Second)
 	setDefault(&opts.PingInterval, 30*time.Second)
@@ -210,8 +229,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	defer expiry.Stop()
 
+	connID := uuid.New()
+	h.opts.Presence.Online(claims.UserID, deviceID, connID)
+	defer h.opts.Presence.Offline(claims.UserID, deviceID, connID)
+
 	go h.writeLoop(ctx, cancel, c, conn)
-	go h.pingLoop(ctx, cancel, c)
+	go h.pingLoop(ctx, cancel, c, func() { h.opts.Presence.Renew(claims.UserID, deviceID, connID) })
 	h.readLoop(ctx, c, conn, expiry)
 }
 
@@ -324,7 +347,7 @@ func (h *Handler) writeLoop(ctx context.Context, cancel context.CancelFunc, c *w
 }
 
 // pingLoop closes the connection when the client stops answering pings. Browsers answer by themselves.
-func (h *Handler) pingLoop(ctx context.Context, cancel context.CancelFunc, c *websocket.Conn) {
+func (h *Handler) pingLoop(ctx context.Context, cancel context.CancelFunc, c *websocket.Conn, onPong func()) {
 	ticker := time.NewTicker(h.opts.PingInterval)
 	defer ticker.Stop()
 	for {
@@ -340,6 +363,7 @@ func (h *Handler) pingLoop(ctx context.Context, cancel context.CancelFunc, c *we
 				cancel()
 				return
 			}
+			onPong()
 		}
 	}
 }

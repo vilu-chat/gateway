@@ -15,6 +15,7 @@ import (
 	"github.com/vilu-chat/gateway/internal/config"
 	"github.com/vilu-chat/gateway/internal/events"
 	"github.com/vilu-chat/gateway/internal/hub"
+	"github.com/vilu-chat/gateway/internal/presence"
 	"github.com/vilu-chat/gateway/internal/server"
 	"github.com/vilu-chat/gateway/internal/ws"
 )
@@ -47,9 +48,16 @@ func run() error {
 		return err
 	}
 
-	// RabbitMQ is deliberately not a readiness check: when the broker is down the gateway keeps its sockets
-	// open and resumes as soon as it returns, and a failing /readyz would also stop new connections.
-	srv := server.New(":"+cfg.Port, nil, log)
+	// Redis only holds presence, which is best effort, so an outage leaves sockets untouched. It is still a
+	// readiness check, so that a gateway that cannot record presence is taken out of rotation for new sockets.
+	// RabbitMQ is deliberately not one: when the broker is down the gateway keeps its sockets open and resumes
+	// as soon as it returns, and a failing /readyz would also stop new connections.
+	presenceStore, err := presence.New(cfg.RedisURL, log)
+	if err != nil {
+		return err
+	}
+	defer presenceStore.Close()
+	srv := server.New(":"+cfg.Port, map[string]server.Check{"redis": presenceStore.Ping}, log)
 
 	// The verifier does not block on the key server: if Keycloak is down at start, sockets are told to retry
 	// (close code 1013) until the keys arrive.
@@ -61,7 +69,7 @@ func run() error {
 	}
 	connections := hub.New(cfg.MaxConnectionsPerUser)
 	wsHandler := ws.New(ws.Options{
-		Verifier: verifier, Hub: connections, Logger: log, AllowedOrigins: cfg.AllowedOrigins,
+		Verifier: verifier, Hub: connections, Logger: log, AllowedOrigins: cfg.AllowedOrigins, Presence: presenceStore,
 	})
 	srv.Handle("GET /ws", wsHandler)
 	// Close the sockets with 1001 before the HTTP server stops, since Shutdown does not wait for hijacked connections.

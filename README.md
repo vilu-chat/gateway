@@ -8,7 +8,7 @@ The design is `notifications-spec.md` in the main repository (`vilu-chat`); the 
 
 ## Status
 
-Steps 1.1, 1.2 and the first half of 1.3 of the build order (`/ws` with auth, hub, pings and re-auth; Redis presence and the Redis readiness check come next, and events are not yet delivered to sockets). It serves `/healthz` and `/readyz`, stops cleanly on SIGTERM and consumes
+Steps 1.1 to 1.3 of the build order: `/ws` with auth, hub, pings and re-auth, Redis presence and a Redis readiness check. Events are not yet delivered to sockets (step 1.4). It serves `/healthz` and `/readyz`, stops cleanly on SIGTERM and consumes
 events from RabbitMQ, reconnecting by itself. The events are only logged for now (type, id, number of recipients,
 never the payload). Authentication, the hub, Redis presence and `/ws` are still to come.
 
@@ -73,7 +73,7 @@ In compose (from `vilu-chat/`): `docker compose up -d --build gateway`. It liste
 | Path | Meaning |
 | --- | --- |
 | `GET /healthz` | Liveness: the process is serving. Checks no dependency, so an outage of Redis or RabbitMQ never restarts the gateway and drops every socket |
-| `GET /readyz` | Readiness: every registered dependency answers (none yet) |
+| `GET /readyz` | Readiness: every registered dependency answers (Redis). RabbitMQ is deliberately not included |
 | `GET /ws` | WebSocket. The first frame must be `{"type":"auth","data":{"token":"<jwt>","device_id":"<uuid>"}}` within 5 seconds. Later `auth` frames refresh the token (same user and device only), and `ack` frames confirm an event. See `frontend-realtime-guide.md` in the main repo |
 
 ### Close codes
@@ -88,3 +88,9 @@ In compose (from `vilu-chat/`): `docker compose up -d --build gateway`. It liste
 | 4429 | More than `MAX_CONNECTIONS_PER_USER` open sockets for this user |
 
 A browser request with a disallowed `Origin` is refused with HTTP 403 before the upgrade. Pings go out every 30 s and a client that does not answer within 10 s is dropped.
+
+## Presence
+
+While a socket is open the gateway keeps `presence:{user_id}` in Redis: a sorted set whose members are `{device_id}:{conn_id}` and whose score is the unix time the entry stops counting (now + 90 s). The entry is written on connect, renewed after every answered ping (30 s), and removed on disconnect. The key itself expires after 120 s. A reader counts only members with a score in the future, so a crashed gateway's entries fade within 90 s.
+
+Presence is best effort. If Redis is down the sockets are untouched, writes are skipped for 5 s at a time (so a connect never waits on Redis), one warning is logged per 30 s, and `/readyz` answers 503 so a new socket is not routed to this instance. `/healthz` stays 200, so the pod is not restarted.
