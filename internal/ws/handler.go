@@ -1,5 +1,4 @@
-// Package ws is the /ws endpoint: it accepts a WebSocket, authenticates it with the first frame, registers it in
-// the hub and keeps it alive until either side leaves.
+// Package ws is the /ws endpoint. Connection life: accept, authenticate, add to hub, run, clean up.
 //
 // Client to server there are only two frames, {"type":"auth","data":{"token","device_id"}} and
 // {"type":"ack","data":{"event_id"}}; anything else is ignored, so new types never break old gateways or clients.
@@ -22,18 +21,19 @@ import (
 	"github.com/vilu-chat/gateway/internal/hub"
 )
 
-// Close codes the clients rely on (frontend-realtime-guide.md).
 const (
-	CloseUnauthorized       = 4401 // no valid auth frame in time, or the token expired
+	// The clients rely on these close codes (frontend-realtime-guide.md).
+	CloseUnauthorized       = 4401
 	CloseTooManyConnections = 4429
+
+	closeGoingAway  = int(websocket.StatusGoingAway)
+	closeRetryLater = int(websocket.StatusTryAgainLater)
 )
 
-// TokenVerifier is satisfied by *auth.Verifier.
 type TokenVerifier interface {
 	Verify(raw string) (auth.Claims, error)
 }
 
-// Options configures the handler. Everything but Verifier and Hub has a default.
 // Presence is told when a connection comes and goes. Renew is called after every answered ping.
 type Presence interface {
 	Online(userID, deviceID, connID uuid.UUID)
@@ -47,6 +47,7 @@ func (noPresence) Online(_, _, _ uuid.UUID)  {}
 func (noPresence) Renew(_, _, _ uuid.UUID)   {}
 func (noPresence) Offline(_, _, _ uuid.UUID) {}
 
+// Options configures the handler. Everything but Verifier and Hub has a default.
 type Options struct {
 	Verifier TokenVerifier
 	Hub      *hub.Hub
@@ -57,7 +58,7 @@ type Options struct {
 	// token in the first frame is what authenticates it.
 	AllowedOrigins []string
 
-	// Presence records who is online. Optional. Its methods must not fail the connection, and must be quick.
+	// Presence is optional. Its methods must not fail the connection, and must be quick.
 	Presence Presence
 
 	// OnAck is called for every valid ack frame. Optional.
@@ -72,7 +73,6 @@ type Options struct {
 	ReadLimit    int64         // bytes per frame from the client, default 4096
 }
 
-// Handler serves /ws.
 type Handler struct {
 	opts    Options
 	log     *slog.Logger
@@ -83,7 +83,6 @@ type Handler struct {
 	wg      sync.WaitGroup
 }
 
-// New returns the handler.
 func New(opts Options) *Handler {
 	setDefault := func(d *time.Duration, v time.Duration) {
 		if *d <= 0 {
@@ -124,7 +123,7 @@ func (h *Handler) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.closing = true
 	h.mu.Unlock()
-	h.opts.Hub.CloseAll(int(websocket.StatusGoingAway), "server restarting")
+	h.opts.Hub.CloseAll(closeGoingAway, "server restarting")
 
 	done := make(chan struct{})
 	go func() { h.wg.Wait(); close(done) }()
@@ -136,7 +135,7 @@ func (h *Handler) Shutdown(ctx context.Context) error {
 	}
 }
 
-func (h *Handler) begin() bool {
+func (h *Handler) trackConnection() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closing {
@@ -152,26 +151,26 @@ func (h *Handler) isClosing() bool {
 	return h.closing
 }
 
-type inFrame struct {
+type clientFrame struct {
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data"`
 }
 
-type authData struct {
+type authPayload struct {
 	Token    string `json:"token"`
 	DeviceID string `json:"device_id"`
 }
 
-type ackData struct {
+type ackPayload struct {
 	EventID string `json:"event_id"`
 }
 
-// closeWith closes with an application close code. The reason is cut to what a close frame can carry.
-func closeWith(c *websocket.Conn, code int, reason string) {
+func closeWith(socket *websocket.Conn, code int, reason string) {
+	// A close frame can only carry a short reason.
 	if len(reason) > 120 {
 		reason = reason[:120]
 	}
-	_ = c.Close(websocket.StatusCode(code), reason)
+	_ = socket.Close(websocket.StatusCode(code), reason)
 }
 
 func (h *Handler) originAllowed(origin string) bool {
@@ -179,166 +178,199 @@ func (h *Handler) originAllowed(origin string) bool {
 	return ok
 }
 
-// ServeHTTP upgrades the request and runs the connection until it ends.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !h.begin() {
+	if !h.trackConnection() {
 		http.Error(w, "the gateway is shutting down", http.StatusServiceUnavailable)
 		return
 	}
 	defer h.wg.Done()
 
-	// WebSockets are not covered by CORS, so the Origin is checked here. The library's own check compares it with
-	// the Host header, which is wrong behind a proxy, hence InsecureSkipVerify below.
-	if origin := r.Header.Get("Origin"); origin != "" && !h.originAllowed(origin) {
-		h.log.Warn("rejected a WebSocket from a disallowed origin", "origin", origin)
-		http.Error(w, "origin not allowed", http.StatusForbidden)
+	socket, ok := h.acceptSocket(w, r)
+	if !ok {
 		return
 	}
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-	if err != nil {
-		return // Accept has already answered
-	}
-	defer c.CloseNow()
-	c.SetReadLimit(h.opts.ReadLimit)
+	defer socket.CloseNow()
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	claims, deviceID, ok := h.authenticate(ctx, c)
+	claims, deviceID, ok := h.readFirstAuthFrame(ctx, socket)
 	if !ok {
 		return
 	}
+	client, ok := h.addToHub(socket, claims.UserID, deviceID)
+	if !ok {
+		return
+	}
+	defer h.opts.Hub.Remove(client)
 
-	conn := hub.NewConn(claims.UserID, deviceID, h.opts.SendBuffer, func(code int, reason string) { closeWith(c, code, reason) })
-	if err := h.opts.Hub.Add(conn); err != nil {
-		closeWith(c, CloseTooManyConnections, "too many connections")
-		return
+	h.runConnection(ctx, cancel, socket, client, claims.Expires)
+}
+
+func (h *Handler) acceptSocket(w http.ResponseWriter, r *http.Request) (*websocket.Conn, bool) {
+	// The library compares Origin with Host, which is wrong behind a proxy, so we check it ourselves.
+	if origin := r.Header.Get("Origin"); origin != "" && !h.originAllowed(origin) {
+		h.log.Warn("rejected a WebSocket from a disallowed origin", "origin", origin)
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return nil, false
 	}
-	defer h.opts.Hub.Remove(conn)
-	if h.isClosing() { // Shutdown ran between begin and Add, so CloseAll did not see this connection
-		closeWith(c, int(websocket.StatusGoingAway), "server restarting")
-		return
+	socket, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return nil, false
 	}
-	h.log.Debug("connected", "user_id", claims.UserID, "device_id", deviceID)
-	defer h.log.Debug("disconnected", "user_id", claims.UserID, "device_id", deviceID)
+	socket.SetReadLimit(h.opts.ReadLimit)
+	return socket, true
+}
+
+// On success the caller must remove the returned client from the hub.
+func (h *Handler) addToHub(socket *websocket.Conn, userID, deviceID uuid.UUID) (*hub.Conn, bool) {
+	client := hub.NewConn(userID, deviceID, h.opts.SendBuffer, func(code int, reason string) { closeWith(socket, code, reason) })
+	if err := h.opts.Hub.Add(client); err != nil {
+		closeWith(socket, CloseTooManyConnections, "too many connections")
+		return nil, false
+	}
+	// Shutdown may have run before Add, so CloseAll would have missed this client.
+	if h.isClosing() {
+		closeWith(socket, closeGoingAway, "server restarting")
+		h.opts.Hub.Remove(client)
+		return nil, false
+	}
+	return client, true
+}
+
+func (h *Handler) runConnection(ctx context.Context, cancel context.CancelFunc, socket *websocket.Conn, client *hub.Conn, expires time.Time) {
+	h.log.Debug("connected", "user_id", client.UserID, "device_id", client.DeviceID)
+	defer h.log.Debug("disconnected", "user_id", client.UserID, "device_id", client.DeviceID)
 
 	// A token is only checked when it is presented, so the connection must not outlive it: without a fresh
 	// auth frame it is closed shortly after the token expires.
-	expiry := time.AfterFunc(time.Until(claims.Expires)+h.opts.ExpiryGrace, func() {
-		closeWith(c, CloseUnauthorized, "token expired")
+	expiryTimer := time.AfterFunc(time.Until(expires)+h.opts.ExpiryGrace, func() {
+		closeWith(socket, CloseUnauthorized, "token expired")
 	})
-	defer expiry.Stop()
+	defer expiryTimer.Stop()
 
 	connID := uuid.New()
-	h.opts.Presence.Online(claims.UserID, deviceID, connID)
-	defer h.opts.Presence.Offline(claims.UserID, deviceID, connID)
+	h.opts.Presence.Online(client.UserID, client.DeviceID, connID)
+	defer h.opts.Presence.Offline(client.UserID, client.DeviceID, connID)
 
-	go h.writeLoop(ctx, cancel, c, conn)
-	go h.pingLoop(ctx, cancel, c, func() { h.opts.Presence.Renew(claims.UserID, deviceID, connID) })
-	h.readLoop(ctx, c, conn, expiry)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer cancel()
+	workers.Go(func() { h.writeQueuedFrames(ctx, cancel, socket, client) })
+	workers.Go(func() {
+		h.pingUntilUnresponsive(ctx, cancel, socket, func() { h.opts.Presence.Renew(client.UserID, client.DeviceID, connID) })
+	})
+	h.readClientFrames(ctx, socket, client, expiryTimer)
 }
 
-// authenticate reads the first frame. On any failure the socket has been closed with the right code.
-func (h *Handler) authenticate(ctx context.Context, c *websocket.Conn) (auth.Claims, uuid.UUID, bool) {
-	// Not a read deadline: the library drops the connection without a close frame when one expires, and the
-	// client should be told why.
-	timer := time.AfterFunc(h.opts.AuthTimeout, func() { closeWith(c, CloseUnauthorized, "no auth frame in time") })
-	typ, data, err := c.Read(ctx)
+func (h *Handler) readFirstAuthFrame(ctx context.Context, socket *websocket.Conn) (auth.Claims, uuid.UUID, bool) {
+	// A read deadline would drop the socket without telling the client why.
+	timer := time.AfterFunc(h.opts.AuthTimeout, func() { closeWith(socket, CloseUnauthorized, "no auth frame in time") })
+	typ, data, err := socket.Read(ctx)
 	if !timer.Stop() || err != nil {
-		return auth.Claims{}, uuid.Nil, false // timed out, or the client left
-	}
-	if typ != websocket.MessageText {
-		closeWith(c, CloseUnauthorized, "the first frame must be an auth frame")
 		return auth.Claims{}, uuid.Nil, false
 	}
-	claims, deviceID, code, reason := h.checkAuthFrame(data)
+	if typ != websocket.MessageText {
+		closeWith(socket, CloseUnauthorized, "the first frame must be an auth frame")
+		return auth.Claims{}, uuid.Nil, false
+	}
+	claims, deviceID, code, reason := h.verifyAuthFrame(data)
 	if code != 0 {
 		h.log.Info("rejected a WebSocket", "reason", reason, "code", code)
-		closeWith(c, code, reason)
+		closeWith(socket, code, reason)
 		return auth.Claims{}, uuid.Nil, false
 	}
 	return claims, deviceID, true
 }
 
-// checkAuthFrame validates an auth frame. A non-zero code says how to close and why.
-func (h *Handler) checkAuthFrame(data []byte) (claims auth.Claims, deviceID uuid.UUID, code int, reason string) {
-	var f inFrame
-	if err := json.Unmarshal(data, &f); err != nil || f.Type != "auth" {
+func (h *Handler) verifyAuthFrame(data []byte) (claims auth.Claims, deviceID uuid.UUID, code int, reason string) {
+	var frame clientFrame
+	if err := json.Unmarshal(data, &frame); err != nil || frame.Type != "auth" {
 		return claims, deviceID, CloseUnauthorized, "the first frame must be an auth frame"
 	}
-	var a authData
-	if err := json.Unmarshal(f.Data, &a); err != nil || a.Token == "" {
+	var payload authPayload
+	if err := json.Unmarshal(frame.Data, &payload); err != nil || payload.Token == "" {
 		return claims, deviceID, CloseUnauthorized, "the auth frame needs a token"
 	}
-	deviceID, err := uuid.Parse(a.DeviceID)
+	deviceID, err := uuid.Parse(payload.DeviceID)
 	if err != nil {
 		return claims, deviceID, CloseUnauthorized, "the auth frame needs a device_id that is a UUID"
 	}
-	claims, err = h.opts.Verifier.Verify(a.Token)
+	claims, err = h.opts.Verifier.Verify(payload.Token)
 	switch {
 	case errors.Is(err, auth.ErrKeysUnavailable):
 		// Not the client's fault: ask it to try again instead of treating the session as lost.
-		return claims, deviceID, int(websocket.StatusTryAgainLater), "cannot check tokens right now, try again"
+		return claims, deviceID, closeRetryLater, "cannot check tokens right now, try again"
 	case err != nil:
 		return claims, deviceID, CloseUnauthorized, "invalid token"
 	}
 	return claims, deviceID, 0, ""
 }
 
-func (h *Handler) readLoop(ctx context.Context, c *websocket.Conn, conn *hub.Conn, expiry *time.Timer) {
+func (h *Handler) readClientFrames(ctx context.Context, socket *websocket.Conn, client *hub.Conn, expiryTimer *time.Timer) {
 	for {
-		typ, data, err := c.Read(ctx)
+		typ, data, err := socket.Read(ctx)
 		if err != nil {
-			h.log.Debug("read ended", "user_id", conn.UserID, "status", int(websocket.CloseStatus(err)), "error", err)
+			h.log.Debug("read ended", "user_id", client.UserID, "status", int(websocket.CloseStatus(err)), "error", err)
 			return
 		}
 		if typ != websocket.MessageText {
 			continue
 		}
-		var f inFrame
-		if json.Unmarshal(data, &f) != nil {
+		var frame clientFrame
+		if json.Unmarshal(data, &frame) != nil {
 			continue
 		}
-		switch f.Type {
+		switch frame.Type {
 		case "auth":
-			// The client refreshed its token. It must be the same user on the same device.
-			claims, deviceID, code, reason := h.checkAuthFrame(data)
-			switch {
-			case code == int(websocket.StatusTryAgainLater):
-				h.log.Warn("could not check a refreshed token; keeping the connection until the old one expires", "user_id", conn.UserID)
-			case code != 0:
-				closeWith(c, code, reason)
+			if !h.refreshToken(socket, client, data, expiryTimer) {
 				return
-			case claims.UserID != conn.UserID || deviceID != conn.DeviceID:
-				closeWith(c, CloseUnauthorized, "the token is for another user or device")
-				return
-			default:
-				expiry.Reset(time.Until(claims.Expires) + h.opts.ExpiryGrace)
 			}
 		case "ack":
-			var a ackData
-			if json.Unmarshal(f.Data, &a) != nil {
-				continue
-			}
-			if eventID, err := uuid.Parse(a.EventID); err == nil && h.opts.OnAck != nil {
-				h.opts.OnAck(conn.UserID, conn.DeviceID, eventID)
-			}
+			h.recordAck(client, frame.Data)
 		}
 	}
 }
 
-// writeLoop is the only writer: it takes frames from the connection's queue.
-func (h *Handler) writeLoop(ctx context.Context, cancel context.CancelFunc, c *websocket.Conn, conn *hub.Conn) {
+func (h *Handler) refreshToken(socket *websocket.Conn, client *hub.Conn, data []byte, expiryTimer *time.Timer) bool {
+	claims, deviceID, code, reason := h.verifyAuthFrame(data)
+	switch {
+	case code == closeRetryLater:
+		h.log.Warn("could not check a refreshed token; keeping the connection until the old one expires", "user_id", client.UserID)
+	case code != 0:
+		closeWith(socket, code, reason)
+		return false
+	case claims.UserID != client.UserID || deviceID != client.DeviceID:
+		closeWith(socket, CloseUnauthorized, "the token is for another user or device")
+		return false
+	default:
+		expiryTimer.Reset(time.Until(claims.Expires) + h.opts.ExpiryGrace)
+	}
+	return true
+}
+
+func (h *Handler) recordAck(client *hub.Conn, data json.RawMessage) {
+	var payload ackPayload
+	if json.Unmarshal(data, &payload) != nil {
+		return
+	}
+	if eventID, err := uuid.Parse(payload.EventID); err == nil && h.opts.OnAck != nil {
+		h.opts.OnAck(client.UserID, client.DeviceID, eventID)
+	}
+}
+
+// This must stay the only writer of data frames.
+func (h *Handler) writeQueuedFrames(ctx context.Context, cancel context.CancelFunc, socket *websocket.Conn, client *hub.Conn) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case frame := <-conn.Frames():
+		case frame := <-client.Frames():
 			wctx, wcancel := context.WithTimeout(ctx, h.opts.WriteTimeout)
-			err := c.Write(wctx, websocket.MessageText, frame)
+			err := socket.Write(wctx, websocket.MessageText, frame)
 			wcancel()
 			if err != nil {
-				h.log.Debug("write failed", "user_id", conn.UserID, "error", err)
+				h.log.Debug("write failed", "user_id", client.UserID, "error", err)
 				cancel()
 				return
 			}
@@ -346,8 +378,8 @@ func (h *Handler) writeLoop(ctx context.Context, cancel context.CancelFunc, c *w
 	}
 }
 
-// pingLoop closes the connection when the client stops answering pings. Browsers answer by themselves.
-func (h *Handler) pingLoop(ctx context.Context, cancel context.CancelFunc, c *websocket.Conn, onPong func()) {
+// Browsers answer pings by themselves.
+func (h *Handler) pingUntilUnresponsive(ctx context.Context, cancel context.CancelFunc, socket *websocket.Conn, onPong func()) {
 	ticker := time.NewTicker(h.opts.PingInterval)
 	defer ticker.Stop()
 	for {
@@ -356,7 +388,7 @@ func (h *Handler) pingLoop(ctx context.Context, cancel context.CancelFunc, c *we
 			return
 		case <-ticker.C:
 			pctx, pcancel := context.WithTimeout(ctx, h.opts.PongTimeout)
-			err := c.Ping(pctx)
+			err := socket.Ping(pctx)
 			pcancel()
 			if err != nil {
 				h.log.Debug("no pong, closing", "error", err)

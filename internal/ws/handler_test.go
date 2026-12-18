@@ -55,6 +55,32 @@ func (p *presenceLog) kinds() (out []string) {
 	return out
 }
 
+func (p *presenceLog) count(kind string) (n int) {
+	for _, k := range p.kinds() {
+		if k == kind {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *presenceLog) renewedAfterOffline() (connID string, found bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	wentOffline := map[string]bool{}
+	for _, ev := range p.events {
+		fields := strings.Fields(ev)
+		kind, conn := fields[0], fields[3]
+		switch {
+		case kind == "offline":
+			wentOffline[conn] = true
+		case kind == "renew" && wentOffline[conn]:
+			return conn, true
+		}
+	}
+	return "", false
+}
+
 type env struct {
 	provider *authtest.Provider
 	hub      *hub.Hub
@@ -604,6 +630,34 @@ func TestPresenceFollowsTheConnection(t *testing.T) {
 	log.mu.Unlock()
 	if len(ids) != 1 {
 		t.Fatalf("%d distinct connection ids, want 1", len(ids))
+	}
+}
+
+func TestNoPresenceRenewalFollowsOffline(t *testing.T) {
+	const connections = 30
+	log := &presenceLog{}
+	e := newEnv(t, func(o *ws.Options) {
+		o.Presence = log
+		o.PingInterval = time.Millisecond
+		o.Hub = hub.New(connections)
+	})
+	for range connections {
+		c := e.connect(t, anna)
+		go func() {
+			for {
+				if _, _, err := c.Read(context.Background()); err != nil {
+					return
+				}
+			}
+		}()
+		time.Sleep(5 * time.Millisecond)
+		c.CloseNow()
+	}
+	waitFor(t, "every connection offline", func() bool { return log.count("offline") == connections })
+	time.Sleep(100 * time.Millisecond)
+
+	if conn, ok := log.renewedAfterOffline(); ok {
+		t.Fatalf("connection %s was renewed after it went offline", conn)
 	}
 }
 
